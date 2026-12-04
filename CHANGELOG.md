@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Post-quantum TLS.** Every connection now uses hybrid post-quantum key exchange
+  (X25519MLKEM768, TLS 1.3). Servers that don't support it are refused, with an
+  error that says so: there is no fallback to classical key exchange.
+
 ## [0.6.0] — 2026-11-26
 
 ### Added

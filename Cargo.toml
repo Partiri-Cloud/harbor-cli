@@ -22,6 +22,10 @@ dirs = "6.0"
 
 # HTTP client — blocking, rustls, no async runtime
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+# TLS for ureq: aws-lc-rs provider, hybrid post-quantum key exchange only
+# (ureq's own config is hardwired to *ring*, which has no ML-KEM)
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots = "1"
 
 # Interactive prompts (select, text, confirm)
 inquire = { version = "0.9", default-features = false, features = ["crossterm"] }

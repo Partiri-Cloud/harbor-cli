@@ -10,6 +10,7 @@
 //! default 30).
 
 use serde::{de::DeserializeOwned, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 use ureq::{Agent, Response};
 
@@ -631,6 +632,7 @@ impl ApiClient {
 
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(timeout_secs))
+            .tls_config(tls_config())
             .build();
 
         Ok(ApiClient {
@@ -673,6 +675,14 @@ impl ApiClient {
                 Err(err) => match *err {
                     ureq::Error::Status(_, resp) => resp,
                     ureq::Error::Transport(t) => {
+                        if is_pq_handshake_refusal(&t) {
+                            return Err(format!(
+                                "Network request failed: TLS handshake refused. partiri only \
+                                 connects with post-quantum key exchange (X25519MLKEM768), and \
+                                 the server may not support it. ({t})"
+                            )
+                            .into());
+                        }
                         return Err(format!("Network request failed: {t}").into());
                     }
                 },
@@ -1427,6 +1437,99 @@ mod database_tests {
             err.to_string().contains("Active job already exists"),
             "{err}"
         );
+    }
+}
+
+/// rustls config for every API request. ureq's default config is hardwired to
+/// *ring*, which only does classical X25519. This one uses aws-lc-rs and offers
+/// only the hybrid post-quantum group X25519MLKEM768, which is TLS 1.3-only, so
+/// there is no classical key exchange to fall back or be downgraded to.
+fn tls_config() -> Arc<rustls::ClientConfig> {
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("aws-lc-rs supports TLS 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+/// Whether a transport error is the server refusing our handshake, which is
+/// what a server without X25519MLKEM768 answers. ureq wraps the rustls error in
+/// a `std::io::Error`, whose `source()` skips it, so read it with `get_ref()`.
+fn is_pq_handshake_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
+    let refusal = |e: &(dyn std::error::Error + 'static)| {
+        matches!(
+            e.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::AlertReceived(
+                rustls::AlertDescription::HandshakeFailure
+            ))
+        )
+    };
+    let mut current = Some(err);
+    while let Some(e) = current {
+        if refusal(e) {
+            return true;
+        }
+        if let Some(inner) = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref())
+        {
+            if refusal(inner) {
+                return true;
+            }
+        }
+        current = e.source();
+    }
+    false
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[test]
+    fn tls_config_offers_only_hybrid_pq() {
+        let config = tls_config();
+        let groups: Vec<_> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(groups, vec![rustls::NamedGroup::X25519MLKEM768]);
+    }
+
+    #[test]
+    fn pq_handshake_refusal_is_detected() {
+        let refused = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+        );
+        assert!(is_pq_handshake_refusal(&refused));
+        let other = std::io::Error::other("connection reset");
+        assert!(!is_pq_handshake_refusal(&other));
+    }
+
+    /// Network: the API edge must negotiate X25519MLKEM768 with our config.
+    /// Run with `cargo test api_edge_negotiates_hybrid_pq -- --ignored`.
+    #[test]
+    #[ignore]
+    fn api_edge_negotiates_hybrid_pq() {
+        let agent = ureq::AgentBuilder::new().tls_config(tls_config()).build();
+        let body = agent
+            .get("https://api.partiri.cloud/cdn-cgi/trace")
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert!(body.contains("kex=X25519MLKEM768"), "{body}");
     }
 }
 
